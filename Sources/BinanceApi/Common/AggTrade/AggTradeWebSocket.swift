@@ -1,72 +1,50 @@
 //
-//  TradeWebSocket.swift
+//  AggTradeWebSocket.swift
 //  BinanceTrader
 //
 //  Created by tutuzhou on 2024/11/14.
 //
-import Foundation
-import CombineWebSocket
-import CombineX
 
-/// 归集交易记录
-public actor AggTradeWebSocket {
-    
-    public private(set) var symbol: Symbol
-    
-    /// websocket连接
-    public var ws = WebSocket()
-    
+import Foundation
+import CombineX
+import LoggingKit
+
+/// 归集交易记录（<symbol>@aggTrade）
+///
+/// 原先是 `actor`，但在 `init` 里 `Task { await setupWebSocket() }` 异步启动，`init` 返回时
+/// 连接还没建立，调用方拿到对象立刻使用会漏掉早期数据；而且它连断线检测都没有，
+/// 也没有 `deinit` 清理。现在改为继承 `WebSocketStream`，连接监管、断线重连、静默检测、
+/// 23h 主动重连和资源清理统一由基类负责。
+///
+/// 注意：类型从 `actor` 变成了 `class`，调用方原先写的 `await ws.tradePublisher` 会变成
+/// 一条「无需 await」的警告（不是错误），去掉 `await` 即可。
+public final class AggTradeWebSocket: WebSocketStream, @unchecked Sendable {
+
+    public let symbol: Symbol
+
     /// 交易的回调
     public let tradePublisher = PassthroughSubject<Trade, Never>()
-    
-    var subscription: AnyCancellable?
-    
+
     public init(symbol: Symbol) {
         self.symbol = symbol
-        
-        Task { [self] in
-            await setupWebSocket()
+        let baseURL = symbol.wssBaseURL(category: .marketStream)
+        let url = URL(string: "\(baseURL)/\(symbol.symbol.lowercased())@aggTrade")
+        // 成交是事件驱动的，冷门交易对可能几分钟没有成交，阈值必须给宽，
+        // 否则会把「没人交易」误判成「断线」而反复重连。
+        super.init(name: "aggTrade \(symbol.symbol)", url: url, silenceTimeout: 120)
+        start()
+    }
+
+    public override func handle(data: Data) {
+        guard let trade = decode(Trade.self, from: data) else { return }
+        guard trade.e == .aggTrade else {
+            logInfo("[\(name)] 收到非 aggTrade 事件：\(trade.e)")
+            return
         }
+        didReceiveAggTrade(trade)
     }
-    
-    func setupWebSocket() {
-        
-        // 监听事件
-        let baseURL = symbol.wssBaseURL
-        let url = "\(baseURL)/\(symbol.symbol.lowercased())@aggTrade"
-        ws.url = URL(string: url)
-        ws.open()
-        
-        // 监听事件
-        subscription = ws.onDataPublisher
-            .sink { [weak self] data in
-                guard let self else { return }
-                Task { [self] in
-                    await self.processData(data)
-                }
-            }
-    }
-    
-    /// 处理数据
-    /// - Parameter data: 收到的数据
-    public func processData(_ data: Data) {
-        do {
-            if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if let e = json.string(for: "e") {
-                    if e == "aggTrade" {
-                        let trade = try JSONDecoder().decode(Trade.self, from: data)
-                        didReceiveAggTrade(trade)
-                    }
-                }
-            }
-        } catch {
-            print("处理数据错误：\(error)")
-        }
-    }
-    
+
     func didReceiveAggTrade(_ trade: Trade) {
-//        print("收到aggTrade: \(trade)")
-        //            print("收到：\(trade.isBuyOrder ? "买入" : "卖出")\(trade.q)btc，时间：\(trade.E)，交易id：\(trade.a)，成交价格：\(trade.p)")
         tradePublisher.send(trade)
     }
 }

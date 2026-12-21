@@ -39,8 +39,9 @@ public struct Trade: Codable, Sendable {
     public var T: Int
     ///    "m": true,            // 做市方是否是买入。如true，则此次成交是一个主动卖出单，否则是一个主动买入单。
     public var m: Bool
-    ///    "M": true             // 请忽略该字段
-    public var M: Bool
+    ///    "M": true             // 请忽略该字段。币安 2026-03 合约 WS 升级后 aggTrade 推送已移除该字段，
+    ///                           // 必须为可选，否则 JSONDecoder 抛 keyNotFound 导致所有行情被丢弃。
+    public var M: Bool?
     
     public var isBuyOrder: Bool {
         m == false

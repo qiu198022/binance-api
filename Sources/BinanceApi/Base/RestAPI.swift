@@ -7,13 +7,14 @@
 
 import Foundation
 import AsyncNetwork
+import LoggingKit
 
 /// Binance接口请求
 public struct RestAPI {
     
     public struct APIError: Error {
-        var msg: String?
-        var code: Int?
+        public var msg: String?
+        public var code: Int?
     }
     
     @discardableResult
@@ -94,7 +95,7 @@ public struct RestAPI {
         } else if newPath.hasPrefix("/fapi/") {
             baseURL = APIConfig.shared.feature.httpBaseURL
         } else {
-            print("暂时不支持path: \(newPath)")
+            logError("不支持的请求路径: \(newPath)")
             throw URLError(.badURL)
         }
         
@@ -138,7 +139,7 @@ public struct RestAPI {
         let response = try await Networking.send(request: req)
         let baRes = BAResponse(res: response)
         if !baRes.succeed {
-            baRes.res.log()
+            logError("请求失败 \(newMethod) \(newPath)：code=\(baRes.code ?? -1), msg=\(baRes.msg ?? "unknown")")
         }
         return baRes
     }

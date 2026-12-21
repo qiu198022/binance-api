@@ -9,44 +9,50 @@ import Foundation
 import LoggingKit
 
 public extension FeatureAccountWebSocket {
-    func postOrder() async throws {
-//        {
-//            "id": "3f7df6e3-2df4-44b9-9919-d2f38f90a99a",
-//            "method": "order.place",
-//            "params": {
-//                "apiKey": "HMOchcfii9ZRZnhjp2XjGXhsOBd6msAhKz9joQaWwZ7arcJTlD2hGPHQj1lGdTjR",
-//                "positionSide": "BOTH",
-//                "price": 43187.00,
-//                "quantity": 0.1,
-//                "side": "BUY",
-//                "symbol": "BTCUSDT",
-//                "timeInForce": "GTC",
-//                "timestamp": 1702555533821,
-//                "type": "LIMIT",
-//                "signature": "0f04368b2d22aafd0ggc8809ea34297eff602272917b5f01267db4efbc1c9422"
-//            }
-//        }
-        let params: [String: Any] = [
+
+    /// 通过 WebSocket API 下单（order.place）
+    ///
+    /// 原实现把 symbol / price / quantity 全写死成了 BTCUSDT / 110187.00 / 0.1，
+    /// 而且发出去之后拿不到响应（没有 id 匹配机制）。现在参数化，并且会等到服务端响应，
+    /// 失败会抛 `FeatureAccountWebSocket.WSAPIError`。
+    ///
+    /// 请求形如：
+    /// ```
+    /// {
+    ///   "id": "3f7df6e3-2df4-44b9-9919-d2f38f90a99a",
+    ///   "method": "order.place",
+    ///   "params": { "apiKey": ..., "symbol": "BTCUSDT", "side": "BUY", ... }
+    /// }
+    /// ```
+    ///
+    /// - Returns: 完整响应 JSON（含 `status` / `result` / `rateLimits`）
+    @discardableResult
+    func postOrder(symbol: String,
+                   side: String,
+                   type: String = "LIMIT",
+                   price: Decimal? = nil,
+                   quantity: Decimal,
+                   timeInForce: String? = "GTC",
+                   positionSide: String = "BOTH",
+                   extraParams: [String: Any] = [:]) async throws -> [String: Any] {
+        var params: [String: Any] = [
             "apiKey": try APIConfig.shared.requireApiKey(),
-            "positionSide": "BOTH",
-            "price": 110187.00,
-            "quantity": 0.1,
-            "side": "BUY",
-            "symbol": "BTCUSDT",
-            "timeInForce": "GTC",
-            "type": "LIMIT",
+            "symbol": symbol,
+            "side": side,
+            "type": type,
+            "positionSide": positionSide,
+            "quantity": "\(quantity)"
         ]
-        let signParams = try params.addSignature()
-        let clientId = UUID().uuidString
-        let fullParams: [String: Any] = [
-            "id": clientId,
-            "method": "order.place",
-            "params": signParams
-        ]
-        logInfo("准备ws登录：\(fullParams)")
-        let jsonData = try JSONSerialization.data(withJSONObject: fullParams)
-        if let jsonString = String(data: jsonData, encoding: .utf8) {
-            try await ws.send(jsonString)
+        if let price {
+            params["price"] = "\(price)"
         }
+        if let timeInForce {
+            params["timeInForce"] = timeInForce
+        }
+        params.merge(extraParams, uniquingKeysWith: { _, new in new })
+
+        let signParams = try params.addSignature()
+        logInfo("ws 下单：\(symbol) \(side) \(type) price=\(price.map { "\($0)" } ?? "-") qty=\(quantity)")
+        return try await request(method: "order.place", params: signParams)
     }
 }

@@ -6,90 +6,41 @@
 //
 
 import Foundation
-import CombineWebSocket
 import CombineX
 import LoggingKit
 import NIOLockedValue
 
-/// 现货的盘口
-public class BookTikerWebSocket: @unchecked Sendable {
-    
-    public private(set) var symbol: Symbol
-    
+/// 最优挂单（bookTicker）订阅
+///
+/// 连接监管、断线重连、静默检测、23h 主动重连全部由 `WebSocketStream` 负责，
+/// 这里只负责解码和分发。
+public final class BookTikerWebSocket: WebSocketStream, @unchecked Sendable {
+
+    public let symbol: Symbol
+
     @NIOLocked
     public var bookTiker: BookTiker?
-    
-    public var bookTikerPublisher = PassthroughSubject<BookTiker?, Never>()
-    
-    /// websocket连接
-    public let ws = WebSocket()
-    
-    var subscriptions = Set<AnyCancellable>()
-    
-    @NIOLocked
-    var lastUpdateTime: Date?
-    
-    var checkTimer: Timer?
-    
+
+    public let bookTikerPublisher = PassthroughSubject<BookTiker, Never>()
+
     public init(symbol: Symbol) {
         self.symbol = symbol
-        
-        setupWebSocket()
-        Task.detached {
-            self.startTimer()
-        }
+        let baseURL = symbol.wssBaseURL(category: .publicStream)
+        let url = URL(string: "\(baseURL)/\(symbol.symbol.lowercased())@bookTicker")
+        // bookTicker 在最优价变化时才推送，冷门交易对可能安静一阵，
+        // 所以连接存活阈值给 30s。策略若要更严格的新鲜度判断，读 lastMessageAt 自己定阈值。
+        super.init(name: "bookTicker \(symbol.symbol)", url: url, silenceTimeout: 30)
+        start()
     }
-    
-    func setupWebSocket() {
-        let baseURL = symbol.wssBaseURL
-        let url = "\(baseURL)/\(symbol.symbol.lowercased())@bookTicker"
-        ws.url = URL(string: url)
-        ws.open()
-        
-        // 监听事件
-        ws.onDataPublisher
-            .sink { [weak self] data in
-                guard let self else { return }
-                Task { [self] in
-                    try processData(data)
-                }
-            }.store(in: &subscriptions)
+
+    public override func handle(data: Data) {
+        guard let bookTiker = decode(BookTiker.self, from: data) else { return }
+        self.bookTiker = bookTiker
+        bookTikerPublisher.send(bookTiker)
     }
-    
-    func startTimer() {
-        // 再起个定时器，定时拉取最新的订单和资产
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
-            guard let self else { return }
-            self.check()
-        }
-        checkTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-    
-    func check() {
-        if let lastUpdateTime {
-            let now = Date()
-            let offset = now.timeIntervalSince(lastUpdateTime)
-            if offset > 2 {
-                logError("book tiker 距离最后一次ws消息已经过去：\(offset)秒，可能ws已经中断了")
-            }
-        }
-    }
-    
-    /// 处理数据
-    /// - Parameter data: 收到的数据
-    public func processData(_ data: Data) throws {
-        lastUpdateTime = Date()
-        do {
-            let bookTiker = try JSONDecoder().decode(BookTiker.self, from: data)
-            self.bookTiker = bookTiker
-            self.bookTikerPublisher.send(bookTiker)
-        } catch {
-            print("处理数据错误：\(error)")
-        }
-    }
-    
-    deinit {
-        checkTimer?.invalidate()
+
+    public override func willDisconnect(reason: String) {
+        // 连接要重建了，把缓存的盘口清掉，避免策略拿着过期价格下单
+        bookTiker = nil
     }
 }

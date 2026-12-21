@@ -107,13 +107,44 @@ public struct Symbol: Sendable {
 }
 
 public extension Symbol {
-    /// wss使用的baseURL
+
+    /// 行情流类别（币安合约 2026-03 架构升级后按类别分端点）
+    enum StreamCategory: Sendable {
+        /// Public 类：如 @depth、@bookTicker
+        case publicStream
+        /// Market 类：如 @markPrice、@aggTrade、@kline
+        case marketStream
+    }
+
+    /// wss使用的baseURL（旧端点，兼容保留）
     var wssBaseURL: String {
         switch type {
         case .spot:
             return APIConfig.shared.spot.wsBaseURL
         case .feature:
             return APIConfig.shared.feature.wsBaseURL
+        }
+    }
+
+    /// 按流类别返回 raw stream 的 baseURL。
+    /// 合约在 2026-03 架构升级后，market 类流必须走 /market/ws，public 类流走 /public/ws，
+    /// 旧的 /ws 端点不再推送 market 类流。现货未做该升级，仍用统一端点。
+    func wssBaseURL(category: StreamCategory) -> String {
+        switch type {
+        case .spot:
+            switch category {
+            case .publicStream:
+                return APIConfig.shared.spot.wsPublicBaseURL
+            case .marketStream:
+                return APIConfig.shared.spot.wsMarketBaseURL
+            }
+        case .feature:
+            switch category {
+            case .publicStream:
+                return APIConfig.shared.feature.wsPublicBaseURL
+            case .marketStream:
+                return APIConfig.shared.feature.wsMarketBaseURL
+            }
         }
     }
 }

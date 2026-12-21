@@ -4,66 +4,42 @@
 //
 //  Created by tutuzhou on 2024/11/14.
 //
-import Foundation
-import CombineWebSocket
-import CombineX
 
-/// 逐笔交易记录
-public class TradeWebSocket: @unchecked Sendable {
-    
-    public private(set) var symbol: Symbol
-    
-    /// websocket连接
-    public var ws = WebSocket()
-    
+import Foundation
+import CombineX
+import LoggingKit
+
+/// 归集交易记录订阅（与 `AggTradeWebSocket` 功能重复）
+///
+/// ⚠️ 命名与实现不符，这里如实说明：类名叫 Trade、原注释写「逐笔交易记录」，但它订阅的一直是
+/// `@aggTrade`（归集成交），和 `AggTradeWebSocket` 完全是同一条流。
+///
+/// 之所以没有改成真正的逐笔流 `@trade`：币安 USDⓈ-M 合约**没有** `@trade` 流（只有现货有），
+/// 改过去会让合约交易对直接连不上。所以保持原行为不变。
+///
+/// 新代码请直接用 `AggTradeWebSocket`；本类仅为兼容既有调用保留。
+public final class TradeWebSocket: WebSocketStream, @unchecked Sendable {
+
+    public let symbol: Symbol
+
     /// 交易的回调
     public let tradePublisher = PassthroughSubject<Trade, Never>()
-    
-    var subscription: AnyCancellable?
-    
+
     public init(symbol: Symbol) {
         self.symbol = symbol
-        setupWebSocket()
+        let baseURL = symbol.wssBaseURL(category: .marketStream)
+        let url = URL(string: "\(baseURL)/\(symbol.symbol.lowercased())@aggTrade")
+        // 成交是事件驱动的，冷门交易对可能几分钟没有成交，阈值必须给宽
+        super.init(name: "trade \(symbol.symbol)", url: url, silenceTimeout: 120)
+        start()
     }
-    
-    func setupWebSocket() {
-        
-        // 监听事件
-        let baseURL = symbol.wssBaseURL
-        let url = "\(baseURL)/\(symbol.symbol.lowercased())@aggTrade"
-        ws.url = URL(string: url)
-        ws.open()
-        
-        // 监听事件
-        subscription = ws.onDataPublisher
-            .sink { [weak self] data in
-                guard let self else { return }
-                Task { [self] in
-                    self.processData(data)
-                }
-            }
+
+    public override func handle(data: Data) {
+        guard let trade = decode(Trade.self, from: data) else { return }
+        didReceiveAggTrade(trade)
     }
-    
-    /// 处理数据
-    /// - Parameter data: 收到的数据
-    public func processData(_ data: Data) {
-        do {
-            if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if let e = json.string(for: "e") {
-                    if e == "aggTrade" {
-                        let trade = try JSONDecoder().decode(Trade.self, from: data)
-                        didReceiveAggTrade(trade)
-                    }
-                }
-            }
-        } catch {
-            print("处理数据错误：\(error)")
-        }
-    }
-    
+
     func didReceiveAggTrade(_ trade: Trade) {
-//        print("收到aggTrade: \(trade)")
-        //            print("收到：\(trade.isBuyOrder ? "买入" : "卖出")\(trade.q)btc，时间：\(trade.E)，交易id：\(trade.a)，成交价格：\(trade.p)")
         tradePublisher.send(trade)
     }
 }

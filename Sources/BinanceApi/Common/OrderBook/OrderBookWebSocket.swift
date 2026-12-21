@@ -1,99 +1,57 @@
 //
-//  TradeWebSocket.swift
+//  OrderBookWebSocket.swift
 //  BinanceTrader
 //
 //  Created by tutuzhou on 2024/11/14.
 //
+
 import Foundation
-import CombineWebSocket
 import CombineX
 import LoggingKit
-import NIOLockedValue
 
-/// 现货的盘口
-public class OrderBookWebSocket: @unchecked Sendable {
-    
-    public private(set) var symbol: Symbol
-    public private(set) var orderBook: OrderBook
-    
-    /// websocket连接
-    public let ws = WebSocket()
-    
+/// 增量深度订阅（<symbol>@depth@100ms）
+///
+/// 连接监管、断线重连、静默检测、23h 主动重连由 `WebSocketStream` 负责；
+/// 快照对齐与序列号校验由 `OrderBook` 负责。
+public final class OrderBookWebSocket: WebSocketStream, @unchecked Sendable {
+
+    public let symbol: Symbol
+    public let orderBook: OrderBook
+
     public let orderBookPublisher = PassthroughSubject<OrderBook, Never>()
-    
-    var subscriptions = Set<AnyCancellable>()
-    
-    @NIOLocked
-    var lastUpdateTime: Date?
-    
-    nonisolated(unsafe) var checkTimer: Timer?
-    
+
     public init(symbol: Symbol) {
         self.symbol = symbol
         self.orderBook = OrderBook(symbol: symbol)
-        setupWebSocket()
-        Task.detached {
-            self.startTimer()
-        }
+        let baseURL = symbol.wssBaseURL(category: .publicStream)
+        let url = URL(string: "\(baseURL)/\(symbol.symbol.lowercased())@depth@100ms")
+        // 100ms 固定频率推送，连续 10s 没消息基本可以确定连接已死
+        super.init(name: "depth \(symbol.symbol)", url: url, silenceTimeout: 10)
+        start()
     }
-    
-    func setupWebSocket() {
-        let baseURL = symbol.wssBaseURL
-        let url = "\(baseURL)/\(symbol.symbol.lowercased())@depth@100ms"
-        ws.url = URL(string: url)
-        ws.open()
-        
-        // 监听事件
-        ws.onDataPublisher
-            .sink { [weak self] data in
-                guard let self else { return }
-                Task {
-                    try processData(data)
-                }
-            }.store(in: &subscriptions)
+
+    public override func didConnect() {
+        // 连接（含重连）建立后必须重新对齐：断开期间漏掉的增量补不回来，
+        // 继续套用旧盘口会让本地深度永久错位。
+        orderBook.resync()
     }
-    
-    func startTimer() {
-        // 再起个定时器，定时拉取最新的订单和资产
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
-            guard let self else { return }
-            self.check()
-        }
-        checkTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+
+    public override func willDisconnect(reason: String) {
+        // 先标记不可用，避免策略在重连窗口里继续用即将过期的深度
+        orderBook.invalidate()
     }
-    
-    func check() {
-        if let lastUpdateTime {
-            let now = Date()
-            let offset = now.timeIntervalSince(lastUpdateTime)
-            if offset > 3 {
-                logError("order book距离最后一次ws消息已经过去：\(offset)秒，可能ws已经中断了")
-            }
-        }
-    }
-    
-    /// 处理数据
-    /// - Parameter data: 收到的数据
-    public func processData(_ data: Data) throws {
+
+    public override func handle(data: Data) {
         do {
-            if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                try update(json: json)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                logError("[\(name)] 增量深度不是 JSON 对象，已丢弃")
+                return
+            }
+            if orderBook.update(message: json) {
+                orderBookPublisher.send(orderBook)
             }
         } catch {
-            print("处理数据错误：\(error)")
+            logError("[\(name)] 增量深度解析失败：\(error)，原始数据：\(String(data: data, encoding: .utf8) ?? "")")
         }
-    }
-    
-    func update(json: [String: Any]) throws {
-        lastUpdateTime = Date()
-        let result = orderBook.update(message: json)
-        if result {
-            orderBookPublisher.send(orderBook)
-        }
-    }
-    
-    deinit {
-        checkTimer?.invalidate()
     }
 }

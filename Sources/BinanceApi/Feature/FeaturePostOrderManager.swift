@@ -12,8 +12,8 @@ import NIOLockedValue
 
 public let BUY = "BUY"
 public let SELL = "SELL"
-//public let LONG = "LONG"
-//public let SHORT = "SHORT"
+public let LONG = "LONG"
+public let SHORT = "SHORT"
 
 public let NEW = "NEW"
 public let PARTIALLY_FILLED = "PARTIALLY_FILLED"
@@ -151,7 +151,9 @@ public class FeaturePostOrderManager: @unchecked Sendable {
                                        isBuy: Bool,
                                        price: Decimal? = nil,
                                        sz: Decimal,
-                                       newClientOrderId: String? = nil) -> [String: Any] {
+                                       newClientOrderId: String? = nil,
+                                       timeInForce: String = "GTX",
+                                       positionSide: String) -> [String: Any] {
         var params = [String: Any]()
         params["symbol"] = instId
         if isBuy {
@@ -159,13 +161,16 @@ public class FeaturePostOrderManager: @unchecked Sendable {
         } else {
             params["side"] = SELL
         }
+        params["positionSide"] = positionSide
         if let instrument = Setup.shared.fSymbols.first(where: { $0.symbol == instId }) {
             let sz = sz.precisionStringWith(precision: instrument.stepSize ?? "")
             params["quantity"] = sz
             if let price = price {
-                params["price"] = price.precisionStringWith(precision: instrument.tickSize ?? "")
+                let tickSize = instrument.tickSize ?? ""
+                let formattedPrice = price.precisionStringWith(precision: tickSize)
+                params["price"] = formattedPrice
                 params["type"] = "LIMIT"
-                params["timeInForce"] = "GTX"
+                params["timeInForce"] = timeInForce
             } else {
                 params["type"] = "MARKET"
             }
@@ -176,15 +181,16 @@ public class FeaturePostOrderManager: @unchecked Sendable {
     }
     
     public static func batchOrder(batchParams: [[String: Any]], maxCount: Int = 5) async throws -> [(Bool, String?)] {
-        
-        let orders = batchParams.compactMap({
+
+        let newOrders = batchParams.compactMap({
             FeatureOrder(symbol: $0.string(for: "symbol") ?? "",
                          clientOrderId: $0.string(for: "newClientOrderId") ?? "",
                          price: $0.string(for: "price") ?? "",
                          origQty: $0.string(for: "quantity") ?? "",
                          side: Side(rawValue: $0.string(for: "side") ?? "") ?? .BUY)
         })
-        FeatureOrderManager.shared.orders += orders
+        // 原子地批量 append INITIAL 兜底单，避免和 WS 推送的 updateWith 互相覆盖
+        FeatureOrderManager.shared.appendPlacedOrders(newOrders)
         
         if batchParams.count == 0 {
             return [(Bool, String?)]()
@@ -231,72 +237,165 @@ public class FeaturePostOrderManager: @unchecked Sendable {
             }
         }
         
-        // 移除失败的订单
-        FeatureOrderManager.shared.orders.removeAll(where: { removeOrderIds.contains($0.clientOrderId) })
-        
+        // 移除失败的订单（原子操作，避免和 WS 推送的 updateWith 互相覆盖）
+        FeatureOrderManager.shared.removeOrders(clientOrderIds: removeOrderIds)
+
         return result
     }
     
+    /// 兼容旧调用名，实际走 `postOrder`
     @discardableResult
     public static func order(params: [String: Any]) async throws -> (succ: Bool, errMsg: String?) {
-        let path = "POST /fapi/v1/order (HMAC SHA256)"
-        if let side = params["side"],
-           let sz = params["quantity"] {
-            logInfo("准备下单，side: \(side), 数量：\(sz)")
-        }
-        // 未下单先添加
+        try await postOrder(params: params)
+    }
+
+    @discardableResult
+    public static func postOrder(params: [String: Any],
+                                 path: String = "POST /fapi/v1/order (HMAC SHA256)") async throws -> (
+        succ: Bool,
+        errMsg: String?
+    ) {
+        // 未下单先添加（原子操作，避免和 WS 推送的 updateWith 互相覆盖）
         let order =
         FeatureOrder(symbol: params.string(for: "symbol") ?? "",
                      clientOrderId: params.string(for: "newClientOrderId") ?? "",
                      price: params.string(for: "price") ?? "",
                      origQty: params.string(for: "quantity") ?? "",
                      side: Side(rawValue: params.string(for: "side") ?? "") ?? .BUY)
-        FeatureOrderManager.shared.orders.append(order)
+        FeatureOrderManager.shared.appendPlacedOrders([order])
         let response = try await RestAPI.send(path: path, params: params)
         if !response.succeed {
-            // 失败时移除
-            FeatureOrderManager.shared.orders.removeAll(where: { $0.clientOrderId == params.string(for: "newClientOrderId") })
+            // 失败时移除（原子操作）
+            let cid = params.string(for: "newClientOrderId") ?? ""
+            FeatureOrderManager.shared.removeOrders(clientOrderIds: [cid])
         }
         return (response.succeed, response.msg)
     }
     
     /// 一键清仓
-    public static func closePositions() async throws -> (succ: Bool, errMsg: String?) {
+    public static func closeAllPositions() async throws -> (succ: Bool, errMsg: String?) {
         let positions = FeatureAccountManager.shared.positions
         if positions.count > 0 {
             for position in positions {
-                if let positionAmt = position.positionAmt.decimal {
-                    let isBuy = position.isBuy
-                    let symbol = position.symbol
-                    let sz = dabs(positionAmt)
-                    let closeParams = orderParamsWith(instId: symbol,
-                                                      isBuy: !isBuy,
-                                                      sz: sz)
-                    return try await order(params: closeParams)
-                }
+                try await position.closePositionNow()
             }
+            return (true, "清仓完成：\(positions.count)")
+        } else {
+            return (true, "没有持仓，不需要清仓")
         }
-        return (false, "没有持仓，不需要清仓")
     }
     
-    /// 平掉所有持仓
-    public static func closeAllPositions() async throws {
-        let path = "GET /fapi/v3/account (HMAC SHA256)"
-        let res = try await RestAPI.post(path: path, dataClass: FeatureAccount.self)
-        if let acc = res.data as? FeatureAccount {
-            let positions = acc.positions ?? []
-            if positions.count > 0 {
-                for position in positions {
-                    if let positionAmt = position.positionAmt.decimal {
-                        let isBuy = position.isBuy
-                        let symbol = position.symbol
-                        let sz = dabs(positionAmt)
-                        let closeParams = orderParamsWith(instId: symbol,
-                                                          isBuy: !isBuy,
-                                                          sz: sz)
-                        try await order(params: closeParams)
-                    }
+    /// 取消全部订单
+    public static func cancelAllOrders(symbol: String) async throws {
+        let path = "DELETE /fapi/v1/allOpenOrders (HMAC SHA256)"
+        let res = try await RestAPI.post(path: path, params: ["symbol": symbol])
+        if res.succeed {
+            logInfo("取消 \(symbol) 所有订单成功")
+        } else {
+            logError("取消 \(symbol) 所有订单失败：\(res.msg ?? "")")
+        }
+    }
+    
+    /// 查询历史成交订单
+    public static func queryHistoryOrders(symbol: String, orderId: String? = nil, limit: Int = 20) async throws -> [FeatureOrder] {
+        let path = "/fapi/v1/allOrders (HMAC SHA256)"
+        let res = try await RestAPI.post(path: path, params: ["symbol": symbol])
+        if res.succeed, let models = res.data as? [FeatureOrder] {
+            logInfo("查询 \(symbol) 历史订单成功：\(models.count) 条")
+            return models
+        } else {
+            logError("查询 \(symbol) 历史订单失败：\(res.msg ?? "")")
+            throw CommonError(message: res.msg ?? "")
+        }
+    }
+    
+    /// 取消订单，少于10个
+    private static func batchCancel(orders: [FeatureOrder], symbol: String) async throws -> [(Bool, String?)]  {
+        if orders.count == 0 {
+            return []
+        }
+        
+        let path = "DELETE /fapi/v1/batchOrders (HMAC SHA256)"
+        let selfOrders = FeatureOrderManager.shared.orders
+        let orderIdList = orders.compactMap({ $0.clientOrderId })
+            .filter({ selfOrders.compactMap({ $0.clientOrderId }).contains($0) }) // 过滤掉不包含的订单
+        if orderIdList.isEmpty {
+            logInfo("没有订单需要取消，退出")
+            return []
+        }
+        // 删除准备取消的订单（原子操作，避免和 WS 推送的 updateWith 互相覆盖）
+        FeatureOrderManager.shared.removeOrders(clientOrderIds: orderIdList)
+        let params = ["symbol": symbol, "origClientOrderIdList": orderIdList] as [String : Any]
+        let response = try await RestAPI.send(path: path, params: params)
+        var result = [(Bool, String?)]()
+        if response.succeed,
+           let data = response.data as? [[String: Any]] {
+            for (index, dic) in data.enumerated() {
+                if dic.string(for: "code") != nil {
+                    let msg = dic.string(for: "msg")
+                    result.append((false, msg))
+                    let clientId = orderIdList[index]
+                    logError("\(clientId) 订单取消失败：\(msg ?? "")")
+                } else {
+                    result.append((true, nil))
                 }
+            }
+        } else {
+            for _ in orders {
+                result.append((false, response.msg))
+            }
+            logError("批量取消订单请求失败：\(response.msg ?? "")")
+        }
+        return result
+    }
+    
+    /// 取消订单，可以多于10个
+    public static func cancel(orders: [FeatureOrder], batchCount: Int = 10) async throws {
+        var orderInfo = [String: [FeatureOrder]]()
+        for order in orders {
+            var orderArr: [FeatureOrder]
+            if let arr = orderInfo[order.symbol] {
+                orderArr = arr
+            } else {
+                orderArr = [FeatureOrder]()
+            }
+            orderArr.append(order)
+            orderInfo[order.symbol] = orderArr
+        }
+        for (symbol, orders) in orderInfo {
+            try await cancel(orders: orders, symbol: symbol, batchCount: batchCount)
+        }
+    }
+    
+    /// 取消订单，可以多于10个
+    public static func cancel(orders: [FeatureOrder], symbol: String, batchCount: Int = 10) async throws {
+        var remainingOrders = orders
+        while remainingOrders.count > 0 {
+            let topOrders: [FeatureOrder]
+            if remainingOrders.count > batchCount {
+                topOrders = Array(remainingOrders.prefix(batchCount))
+                remainingOrders = remainingOrders.suffix(remainingOrders.count - topOrders.count)
+            } else {
+                // 少于或等于10个了，一次取消
+                topOrders = remainingOrders
+                remainingOrders = []
+            }
+            
+            let result = try await batchCancel(orders: topOrders, symbol: symbol)
+            
+            var succ = 0
+            var errMsg = ""
+            for (_, handler) in result.enumerated() {
+                if handler.0 {
+                    succ += 1
+                } else {
+                    errMsg = "\(errMsg)\(handler.1 ?? "")"
+                }
+            }
+            if succ == topOrders.count {
+                logInfo("批量取消 \(succ) 个订单全部成功")
+            } else {
+                logError("批量取消订单：\(succ) 个成功，\(topOrders.count - succ) 个失败, \(errMsg)")
             }
         }
     }

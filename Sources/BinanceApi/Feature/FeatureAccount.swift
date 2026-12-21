@@ -93,12 +93,25 @@ public struct FeatureAccount: Codable, Sendable {
         public var isSell: Bool {
             positionAmt.double ?? 0 < 0
         }
+
+        /// 双向里 SHORT 数量也可能是正数，平仓方向看 positionSide
+        public var isLongSide: Bool {
+            if positionSide == SHORT { return false }
+            if positionSide == LONG { return true }
+            return isBuy
+        }
         
         /// 立马平仓
         public func closePositionNow() async throws {
-            if let q = positionAmt.decimal {
-                let params = FeaturePostOrderManager.orderParamsWith(instId: symbol, isBuy: !isBuy, sz: dabs(q))
-                try await FeaturePostOrderManager.order(params: params)
+            if let q = positionAmt.decimal, q != 0 {
+                let isLong = isLongSide
+                let params = FeaturePostOrderManager.orderParamsWith(
+                    instId: symbol,
+                    isBuy: !isLong,
+                    sz: dabs(q),
+                    positionSide: isLong ? LONG : SHORT
+                )
+                try await FeaturePostOrderManager.postOrder(params: params)
             }
         }
     }
