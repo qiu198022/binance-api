@@ -42,6 +42,14 @@ public class FeatureOrderManager: @unchecked Sendable {
     /// 只在 changeOrderQueue 锁内读写。
     private var localSeenAt: [String: Date] = [:]
 
+    /// 是否已经用 REST `openOrders` 成功刷新过至少一次。
+    /// 刷新前本地表为空不能当成「交易所没有这张单」。
+    private var didRefreshOpenOrders = false
+
+    public var hasRefreshedOpenOrders: Bool {
+        changeOrderQueue.sync { didRefreshOpenOrders }
+    }
+
     /// 在 orders 数组的锁内执行原子 read-modify-write 操作。
     /// 所有需要对 orders 做多步读写（removeAll + append、批量 append、复合过滤等）的调用方
     /// 都应该走这里，确保整个闭包在锁内完成，避免和并发的 updateWith / 下单清理互相覆盖。
@@ -141,7 +149,9 @@ public class FeatureOrderManager: @unchecked Sendable {
             }
 
             orders = merged
+            self.didRefreshOpenOrders = true
         }
+        ordersDidChange.send()
     }
 
     /// 订单状态是否仍活跃（还可能继续成交）

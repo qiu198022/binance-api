@@ -119,6 +119,9 @@ public class FeatureAccountManager: @unchecked Sendable {
                     new.unrealizedProfit = position.up
                     new.positionSide = position.ps
                     new.isolatedWallet = position.iw
+                    if !position.ep.isEmpty {
+                        new.entryPrice = position.ep
+                    }
                     positions[index] = new
                 } else {
                     // 没找到对应的资产，加一个新的
@@ -132,7 +135,8 @@ public class FeatureAccountManager: @unchecked Sendable {
                         isolatedWallet: position.iw,
                         initialMargin: "",
                         maintMargin: "",
-                        updateTime: update.E
+                        updateTime: update.E,
+                        entryPrice: position.ep
                     )
                     positions.append(new)
                 }

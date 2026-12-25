@@ -271,6 +271,35 @@ public class FeaturePostOrderManager: @unchecked Sendable {
         }
         return (response.succeed, response.msg)
     }
+
+    /// 按自定义订单号查合约订单。限价单要靠这个确认是否真成交。
+    /// 路径前缀是 GET，`RestAPI.send` 会按前缀发签名 GET；必须带上 symbol 和 origClientOrderId。
+    /// 网络或接口失败会抛错，不能当成订单不存在。成功但解不出订单时返回 nil。
+    public static func queryOrder(symbol: String, origClientOrderId: String) async throws -> FeatureOrder? {
+        let path = "GET /fapi/v1/order (HMAC SHA256)"
+        let params: [String: Any] = [
+            "symbol": symbol,
+            "origClientOrderId": origClientOrderId
+        ]
+        let res = try await RestAPI.post(path: path, params: params, dataClass: FeatureOrder.self)
+        return res.data as? FeatureOrder
+    }
+
+    /// 按自定义订单号撤合约订单。本地还没有交易所 orderId 时也能撤。
+    @discardableResult
+    public static func cancelOrder(symbol: String, origClientOrderId: String) async throws -> Bool {
+        let path = "DELETE /fapi/v1/order (HMAC SHA256)"
+        let params: [String: Any] = [
+            "symbol": symbol,
+            "origClientOrderId": origClientOrderId
+        ]
+        let response = try await RestAPI.send(path: path, params: params)
+        if response.succeed {
+            FeatureOrderManager.shared.removeOrders(clientOrderIds: [origClientOrderId])
+            return true
+        }
+        return false
+    }
     
     /// 一键清仓
     public static func closeAllPositions() async throws -> (succ: Bool, errMsg: String?) {

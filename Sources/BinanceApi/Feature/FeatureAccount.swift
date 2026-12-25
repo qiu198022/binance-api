@@ -85,6 +85,8 @@ public struct FeatureAccount: Codable, Sendable {
         public var maintMargin: String
         /// "updateTime": 0                    // 更新时间
         public var updateTime: Int
+        /// v2 账户和推送里的开仓均价。v3 账户常常没有这一栏
+        public var entryPrice: String? = nil
         
         public var isBuy: Bool {
             positionAmt.double ?? 0 > 0
